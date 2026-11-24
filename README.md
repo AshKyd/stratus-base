@@ -108,7 +108,31 @@ if (await client.canSync()) {
 }
 ```
 
-### 6. Session Reset & Logout
+The lock's `operation` is `'sync'` or `'defragment'`. Long runs rewrite the lock with a fresh `date` (`refreshLock()` on the sync context) so other clients don't treat it as abandoned.
+
+### 6. Defragmenting (`consolidate()`, `MiddlewareZipChunk` only)
+
+`consolidate()` repacks every live file into fresh chunks and deletes the old ones, removing old file versions from the remote.
+
+- Takes the sync lock (operation `'defragment'`), syncs, then repacks. Returns the result of that sync.
+- Throws `SyncConflictError` without changing the remote while any file is in conflict. Resolve the conflicts first.
+- Safe to interrupt at any point:
+  - New chunks are numbered after the current highest one and uploaded under temp names.
+  - They are renamed into place before any old chunk is deleted.
+  - Later chunks win on extract, so old and new chunks side by side still restore correctly.
+- Every new chunk keeps the cumulative deletion tombstones, so clients that missed a deletion still apply it.
+- Temp chunks left by an interrupted run are deleted on the next run.
+- Progress events use phase `'defragmenting'` with a `step` (`syncing`, `packing`, `uploading`, `swapping`, `cleaning`). In these events, `totalFiles`/`completedFiles` count chunks.
+- `estimateConsolidation()` returns `{ currentChunks, estimatedChunks, totalBytes }` from local metadata, with no download.
+
+```typescript
+const { estimatedChunks } = await client.estimateConsolidation();
+const result = await client.consolidate();
+```
+
+When a chunk is downloaded again, files in it that this client already has at the same version are not reported in `updated`.
+
+### 7. Session Reset & Logout
 
 Call `reset()` to recursively delete the local cache folder in OPFS and clear credentials on the configured backend:
 
@@ -116,7 +140,7 @@ Call `reset()` to recursively delete the local cache folder in OPFS and clear cr
 await client.reset();
 ```
 
-### 7. Direct 7z Archive Access (`SevenZipWriter` / `SevenZipReader`)
+### 8. Direct 7z Archive Access (`SevenZipWriter` / `SevenZipReader`)
 
 `SevenZipWriter` and `SevenZipReader` provide direct access to the underlying 7z WebAssembly codec.
 

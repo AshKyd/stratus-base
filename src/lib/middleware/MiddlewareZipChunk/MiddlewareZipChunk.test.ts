@@ -470,25 +470,25 @@ test('MiddlewareZipChunk sync runs', async (t) => {
 			await stratus.consolidate();
 
 			// Verify defragmented state:
-			// - Only archive_chunk_001.7z should exist now because file1.md (15 bytes) is the only active file,
-			//   and archive_chunk_002/003 are deleted as file2 was deleted.
-			assert.ok(backend.getFilesMap().has('/archive_chunk_001.7z'));
-			assert.ok(!backend.getFilesMap().has('/archive_chunk_002.7z'));
-			assert.ok(!backend.getFilesMap().has('/archive_chunk_003.7z'));
+			// - file1.md (15 bytes) is the only live file, so one new chunk is written. It is numbered
+			//   after the old highest (003), and the old chunks are deleted.
+			const chunkNames = [...backend.getFilesMap().keys()].filter((p) =>
+				p.includes('archive_chunk')
+			);
+			assert.deepStrictEqual(chunkNames, ['/archive_chunk_004.7z']);
 
-			// Verify chunk 001 contains the latest content of file1.md and empty deleted list
-			const zipFile = backend.getFilesMap().get('/archive_chunk_001.7z')!;
+			// The new chunk holds the latest content of file1.md and keeps file2's tombstone
+			const zipFile = backend.getFilesMap().get('/archive_chunk_004.7z')!;
 			const filesMap = await readZipEntries(zipFile.content, 'test-pass');
 			assert.strictEqual(filesMap.get('/file1.md'), '543210987654321');
 
 			const chunkMeta = JSON.parse(filesMap.get('.metadata.json')!);
-			assert.deepStrictEqual(chunkMeta.deleted, []);
+			assert.deepStrictEqual(chunkMeta.deleted, ['/file2.md']);
 
 			// Verify local chunks cache matches
 			const meta = await stratus.getMetadata();
 			assert.ok(meta.chunks);
-			assert.ok(meta.chunks['/archive_chunk_001.7z']);
-			assert.strictEqual(meta.chunks['/archive_chunk_002.7z'], undefined);
+			assert.deepStrictEqual(Object.keys(meta.chunks), ['/archive_chunk_004.7z']);
 
 			// Every cached chunk must keep at least one freshness signal, or it can never be recognised as
 			// changed (or unchanged) on a later sync.
@@ -683,12 +683,12 @@ test('MiddlewareZipChunk sync runs', async (t) => {
 			);
 
 			await sub.test('A resolved conflict sidecar stays gone after later syncs', async () => {
-				// consolidate() packs sidecars so both versions of a conflict survive for the person to
-				// choose between, which means resolving one has to propagate as a deletion.
-				await client2.consolidate();
+				// consolidate() refuses while a conflict is unresolved, and leaves the remote alone.
+				await assert.rejects(() => client2.consolidate(), { name: 'SyncConflictError' });
 
 				await client2.resolveConflict('/shared.txt', new TextEncoder().encode('Merged by User 2'));
 				assert.strictEqual(await client2.stat('/shared_updates.txt'), null);
+				await client2.consolidate();
 
 				await client2.sync();
 				await client2.sync();
@@ -965,4 +965,325 @@ test('MiddlewareZipChunk pull rejects when a chunk download fails', async () => 
 	backend.failPath = '/archive_chunk_002.7z';
 
 	await assert.rejects(() => puller.sync(), /boom/);
+});
+
+// ==========================================
+// consolidate() (defragmenting)
+// ==========================================
+
+const encode = (text: string) => new TextEncoder().encode(text);
+const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+
+/** A client on a shared backend, with a small chunk limit so tests get several chunks quickly. */
+function consolidateClient(backend: MemoryStorage, localRoot: string, chunkSizeLimit = 20) {
+	return new StratusBase({
+		backend,
+		localRoot,
+		clientName: localRoot,
+		middleware: new MiddlewareZipChunk({ password: 'defrag-pass', chunkSizeLimit })
+	});
+}
+
+/** Remote chunk names, sorted. */
+const chunkNames = (backend: MemoryStorage) =>
+	[...backend.getFilesMap().keys()].filter((path) => /^\/archive_chunk_\d+\.7z$/.test(path)).sort();
+
+/** Remote paths that look like temp uploads. */
+const tempNames = (backend: MemoryStorage) =>
+	[...backend.getFilesMap().keys()].filter(
+		(path) => path.includes('.tmp.') || path.includes('temp_')
+	);
+
+/** Writes each file and syncs after each, so every version lands in the remote history. */
+async function writeAndSync(client: StratusBase, files: Array<[string, string]>) {
+	await files.reduce(async (previous, [path, text]) => {
+		await previous;
+		await client.writeFile(path, encode(text));
+		await client.sync();
+	}, Promise.resolve());
+}
+
+test('consolidate() holds the sync lock as "defragment" and releases it', async () => {
+	setStorageManager(new MockStorageManager());
+
+	class LockRecordingStorage extends MemoryStorage {
+		lockWrites: Array<{ lockId?: string; operation: string }> = [];
+		override writeFile(path: string, content: Uint8Array, options?: any) {
+			if (path === '/sync.lock') this.lockWrites.push(JSON.parse(decode(content)));
+			return super.writeFile(path, content, options);
+		}
+	}
+
+	const backend = new LockRecordingStorage();
+	const client = consolidateClient(backend, '/lock1');
+	await writeAndSync(client, [
+		['/a.md', 'aaaaaaaaaaaaaaa'],
+		['/b.md', 'bbbbbbbbbbbbbbb']
+	]);
+	backend.lockWrites = [];
+
+	await client.consolidate();
+
+	// One write to take the lock, then one refresh per uploaded chunk, all with the same lockId
+	assert.ok(backend.lockWrites.length >= 3, `expected refreshes, got ${backend.lockWrites.length}`);
+	assert.ok(backend.lockWrites.every(({ operation }) => operation === 'defragment'));
+	assert.strictEqual(new Set(backend.lockWrites.map(({ lockId }) => lockId)).size, 1);
+	assert.ok(!backend.getFilesMap().has('/sync.lock'), 'lock was not released');
+});
+
+test('consolidate() is refused while another device holds the lock', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client = consolidateClient(backend, '/locked1');
+	await writeAndSync(client, [['/a.md', 'aaaaaaaaaaaaaaa']]);
+	const before = chunkNames(backend);
+
+	await backend.writeFile(
+		'/sync.lock',
+		encode(
+			JSON.stringify({
+				lockId: 'other',
+				date: new Date().toISOString(),
+				clientName: 'Other',
+				operation: 'sync'
+			})
+		)
+	).finished;
+
+	await assert.rejects(() => client.consolidate(), { name: 'SyncLockedError' });
+	assert.deepStrictEqual(chunkNames(backend), before);
+});
+
+test('consolidate() leaves the old chunks untouched when the lock is lost mid-run', async () => {
+	setStorageManager(new MockStorageManager());
+
+	/** Another device takes over the lock as soon as the first temp chunk is uploaded. */
+	class LockStealingStorage extends MemoryStorage {
+		steal = false;
+		override writeFile(path: string, content: Uint8Array, options?: any) {
+			const op = super.writeFile(path, content, options);
+			if (!this.steal || !path.includes('.tmp.')) return op;
+			return new BaseStorageOperation(async () => {
+				await op.finished;
+				const lock = {
+					lockId: 'thief',
+					date: new Date().toISOString(),
+					clientName: 'Thief',
+					operation: 'sync'
+				};
+				await super.writeFile('/sync.lock', encode(JSON.stringify(lock))).finished;
+			});
+		}
+	}
+
+	const backend = new LockStealingStorage();
+	const client = consolidateClient(backend, '/lost1');
+	await writeAndSync(client, [
+		['/a.md', 'aaaaaaaaaaaaaaa'],
+		['/b.md', 'bbbbbbbbbbbbbbb']
+	]);
+	const before = new Map(
+		chunkNames(backend).map((path) => [path, backend.getFilesMap().get(path)!.etag])
+	);
+	backend.steal = true;
+
+	await assert.rejects(() => client.consolidate(), { name: 'SyncLockLostError' });
+
+	const after = new Map(
+		chunkNames(backend).map((path) => [path, backend.getFilesMap().get(path)!.etag])
+	);
+	assert.deepStrictEqual(after, before, 'old chunks changed');
+	assert.deepStrictEqual(tempNames(backend), [], 'temp chunks were left behind');
+	// The thief's lock is not ours to remove
+	assert.ok(backend.getFilesMap().has('/sync.lock'));
+});
+
+test('consolidate() keeps tombstones, so a device that missed a deletion still applies it', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client1 = consolidateClient(backend, '/tomb1');
+	const client2 = consolidateClient(backend, '/tomb2');
+
+	await writeAndSync(client1, [
+		['/keep.md', 'keep keep keep!'],
+		['/gone.md', 'gone gone gone!']
+	]);
+	await client2.sync();
+	assert.ok(await client2.stat('/gone.md'));
+
+	await client1.deleteFile('/gone.md');
+	await client1.sync();
+	await client1.consolidate();
+
+	const result = await client2.sync();
+	assert.strictEqual(await client2.stat('/gone.md'), null, 'deleted file came back');
+	assert.ok(result.deleted.includes('/gone.md'));
+	assert.strictEqual(decode(await client2.readFile('/keep.md')), 'keep keep keep!');
+	// The re-downloaded but unchanged file is not reported as an update
+	assert.ok(!result.updated.includes('/keep.md'), JSON.stringify(result));
+});
+
+test('consolidate() leaves a valid store when old chunks cannot be deleted', async () => {
+	setStorageManager(new MockStorageManager());
+
+	/** Simulates stopping after the new chunks are in place but before the old ones are removed. */
+	class UndeletableChunkStorage extends MemoryStorage {
+		blockChunkDeletes = false;
+		override async deleteFile(path: string) {
+			if (this.blockChunkDeletes && /^\/archive_chunk_\d+\.7z$/.test(path)) {
+				throw new Error(`cannot delete ${path}`);
+			}
+			return super.deleteFile(path);
+		}
+	}
+
+	const backend = new UndeletableChunkStorage();
+	const client = consolidateClient(backend, '/undeletable1');
+	await writeAndSync(client, [
+		['/note.md', 'version one....'],
+		['/note.md', 'version two....'],
+		['/other.md', 'other other....']
+	]);
+	const oldChunks = chunkNames(backend);
+	backend.blockChunkDeletes = true;
+
+	await client.consolidate();
+
+	// Old and new chunks side by side
+	assert.ok(chunkNames(backend).length > oldChunks.length);
+	assert.ok(oldChunks.every((path) => chunkNames(backend).includes(path)));
+
+	// A fresh device restores the newest versions, because new chunks are extracted last
+	const fresh = consolidateClient(backend, '/undeletable-fresh');
+	await fresh.sync();
+	assert.strictEqual(decode(await fresh.readFile('/note.md')), 'version two....');
+	assert.strictEqual(decode(await fresh.readFile('/other.md')), 'other other....');
+
+	// The consolidating device keeps the old chunks cached, so it never re-extracts old versions
+	const again = await client.sync();
+	assert.deepStrictEqual(again.updated, []);
+	assert.strictEqual(decode(await client.readFile('/note.md')), 'version two....');
+
+	// The next run removes the leftovers
+	backend.blockChunkDeletes = false;
+	await client.consolidate();
+	assert.ok(oldChunks.every((path) => !chunkNames(backend).includes(path)));
+});
+
+test('consolidate() refuses during a conflict, emits it, and leaves the remote alone', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client1 = consolidateClient(backend, '/conflict1', 5000);
+	const client2 = consolidateClient(backend, '/conflict2', 5000);
+
+	await writeAndSync(client1, [['/shared.md', 'start']]);
+	await client2.sync();
+	await writeAndSync(client1, [['/shared.md', 'from client 1']]);
+	await client2.writeFile('/shared.md', encode('from client 2'));
+
+	const before = new Map(
+		chunkNames(backend).map((path) => [path, backend.getFilesMap().get(path)!.etag])
+	);
+	const conflicts: string[] = [];
+	client2.on('conflict', ({ path }) => conflicts.push(path));
+
+	await assert.rejects(() => client2.consolidate(), { name: 'SyncConflictError' });
+	assert.deepStrictEqual(conflicts, ['/shared.md']);
+
+	const after = new Map(
+		chunkNames(backend).map((path) => [path, backend.getFilesMap().get(path)!.etag])
+	);
+	assert.deepStrictEqual(after, before);
+
+	// Still refused on a later run until the conflict is resolved
+	await assert.rejects(() => client2.consolidate(), { name: 'SyncConflictError' });
+	await client2.resolveConflict('/shared.md', encode('merged'));
+	await client2.consolidate();
+
+	await client1.sync();
+	assert.strictEqual(decode(await client1.readFile('/shared.md')), 'merged');
+});
+
+test('estimateConsolidation() matches the chunks consolidate() writes', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client = consolidateClient(backend, '/estimate1');
+	await writeAndSync(
+		client,
+		Array.from({ length: 7 }, (_, index): [string, string] => [
+			`/n${index}.md`,
+			`note number ${index}`
+		])
+	);
+	// Overwrites add history the estimate should not count
+	await writeAndSync(client, [['/n0.md', 'note number 0 v2']]);
+
+	const estimate = await client.estimateConsolidation();
+	assert.strictEqual(estimate.currentChunks, chunkNames(backend).length);
+
+	await client.consolidate();
+	assert.ok(
+		Math.abs(estimate.estimatedChunks - chunkNames(backend).length) <= 1,
+		`estimated ${estimate.estimatedChunks}, wrote ${chunkNames(backend).length}`
+	);
+	assert.ok(estimate.estimatedChunks < estimate.currentChunks);
+});
+
+test('consolidate() removes temp chunks left by an interrupted run', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client = consolidateClient(backend, '/leftover1');
+	await writeAndSync(client, [['/a.md', 'aaaaaaaaaaaaaaa']]);
+
+	await backend.writeFile('/archive_chunk_009.7z.tmp.old-lock', encode('partial')).finished;
+	await backend.writeFile('/temp_archive_chunk_001.7z', encode('partial')).finished;
+
+	await client.consolidate();
+	assert.deepStrictEqual(tempNames(backend), []);
+});
+
+test('consolidate() returns its first sync result and reports each step', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client1 = consolidateClient(backend, '/result1');
+	const client2 = consolidateClient(backend, '/result2');
+	await writeAndSync(client1, [
+		['/one.md', 'one one one one'],
+		['/two.md', 'two two two two']
+	]);
+
+	const steps: string[] = [];
+	let last: { totalFiles?: number; completedFiles?: number } = {};
+	client2.on('progress', (progress) => {
+		if (progress.phase !== 'defragmenting') return;
+		steps.push(progress.step!);
+		last = progress;
+	});
+
+	const result = await client2.consolidate();
+	assert.deepStrictEqual([...result.created].sort(), ['/one.md', '/two.md']);
+
+	['syncing', 'packing', 'uploading', 'swapping', 'cleaning'].forEach((step) =>
+		assert.ok(steps.includes(step), `missing step ${step}: ${JSON.stringify(steps)}`)
+	);
+	assert.strictEqual(last.completedFiles, last.totalFiles);
+});
+
+test('A re-downloaded chunk only reports the files that changed', async () => {
+	setStorageManager(new MockStorageManager());
+	const backend = new MemoryStorage();
+	const client1 = consolidateClient(backend, '/changed1', 5000);
+	const client2 = consolidateClient(backend, '/changed2', 5000);
+
+	await client1.writeFile('/same.md', encode('same'));
+	await client1.writeFile('/edited.md', encode('before'));
+	await client1.sync();
+	await client2.sync();
+
+	// Rewrites the one chunk holding both files
+	await writeAndSync(client1, [['/edited.md', 'after!']]);
+
+	const result = await client2.sync();
+	assert.deepStrictEqual(result.updated, ['/edited.md']);
+	assert.strictEqual(decode(await client2.readFile('/edited.md')), 'after!');
 });

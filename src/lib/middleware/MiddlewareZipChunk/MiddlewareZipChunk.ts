@@ -1,11 +1,13 @@
 import { mapLimit } from 'async';
-import type { StorageBackend, StorageFileInfo } from '../../types.ts';
+import type { StorageBackend, StorageFileInfo, SyncProgress } from '../../types.ts';
 import type {
 	StratusMiddleware,
 	StratusSyncContext,
+	StratusMetadata,
 	SyncConflict,
 	SyncResult,
-	ChunkMetadata
+	ChunkMetadata,
+	ConsolidationEstimate
 } from '../../StratusBase.ts';
 import { SyncConflictError } from '../../StratusBase.ts';
 import { SevenZipWriter, SevenZipReader, probeJS7z } from '../../utils/codec7z.ts';
@@ -26,6 +28,28 @@ interface PullProgress {
 	completedChunks: number;
 	/** Bytes received so far for each download still running, keyed by chunk path. */
 	inFlightLoaded: Map<string, number>;
+}
+
+/**
+ * Upload files a run may leave behind if it is interrupted: `archive_chunk_NNN.7z.tmp.<lockId>`,
+ * plus the fixed `temp_archive_chunk_NNN.7z` / `temp_sync_archive_chunk_NNN.7z` names older
+ * versions used.
+ */
+const LEFTOVER_TEMP_CHUNK_REGEX =
+	/^(archive_chunk_\d+\.7z\.tmp\..+|temp_(sync_)?archive_chunk_\d+\.7z)$/;
+
+/**
+ * Running upload totals across every chunk written in one run, so progress events show the whole
+ * upload rather than 0→100 per archive.
+ */
+interface UploadTracker {
+	totalBytes: number;
+	totalChunks: number;
+	getCompletedBytes: () => number;
+	getCompletedChunks: () => number;
+	onChunkComplete: (uploadedBytes: number) => void;
+	/** Merged into every progress event, e.g. to report uploads as part of `defragmenting`. */
+	progressOverrides?: Partial<SyncProgress>;
 }
 
 /** What the remote listing tells us about a chunk, used to decide whether our cached copy is stale. */
@@ -347,13 +371,7 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 		chunkPath: string,
 		filesMap: Map<string, Uint8Array>,
 		chunkMeta: ChunkMetadata,
-		uploadTracker?: {
-			totalBytes: number;
-			totalChunks: number;
-			getCompletedBytes: () => number;
-			getCompletedChunks: () => number;
-			onChunkComplete: (uploadedBytes: number) => void;
-		}
+		uploadTracker?: UploadTracker
 	): Promise<number> {
 		const metaContent = new TextEncoder().encode(JSON.stringify(chunkMeta, null, 2));
 		filesMap.set('.metadata.json', metaContent);
@@ -373,7 +391,8 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 							Math.round((uploadTracker.getCompletedBytes() / uploadTracker.totalBytes) * 100)
 						)
 					: 0,
-			message: `Uploading ${chunkPath}...`
+			message: `Uploading ${chunkPath}...`,
+			...uploadTracker?.progressOverrides
 		});
 
 		const op = context.backend.writeFile(chunkPath, zipBytes, { atomic: this.atomic });
@@ -406,13 +425,7 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 		chunkPath: string,
 		loaded: number,
 		total: number,
-		uploadTracker?: {
-			totalBytes: number;
-			totalChunks: number;
-			getCompletedBytes: () => number;
-			getCompletedChunks: () => number;
-			onChunkComplete: (uploadedBytes: number) => void;
-		}
+		uploadTracker?: UploadTracker
 	): void {
 		const verb = phase === 'uploading' ? 'Uploading' : 'Downloading';
 		if (uploadTracker && phase === 'uploading') {
@@ -427,7 +440,8 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 				percentage:
 					globalTotal > 0 ? Math.min(99, Math.round((globalLoaded / globalTotal) * 100)) : 0,
 				currentFile: chunkPath,
-				message: `${verb} ${chunkPath}...`
+				message: `${verb} ${chunkPath}...`,
+				...uploadTracker.progressOverrides
 			});
 		} else {
 			context.reportProgress({
@@ -546,6 +560,18 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 					localFile && (localFile.status === 'dirty' || localFile.status === 'deleted');
 
 				if (!isLocalModified) {
+					// Already have this exact version: a chunk can be downloaded again without the file
+					// changing (another file in it changed, or the store was consolidated). Reporting it
+					// as `updated` would make the app reindex it and close it if open. The chunk's
+					// `modifiedAt` is our `localModifiedAt` when we uploaded it, or our
+					// `remoteModifiedAt` when we downloaded it before.
+					const isUnchanged =
+						localFile?.status === 'clean' &&
+						localFile.size === content.length &&
+						(remoteModifiedAt === localFile.remoteModifiedAt ||
+							remoteModifiedAt === localFile.localModifiedAt);
+					if (isUnchanged) return;
+
 					// Non-modified locally, safe to extract/lazy-load
 					localFiles[path] = {
 						path,
@@ -669,7 +695,7 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 			chunk: ChunkMetadata;
 			zipLength: number;
 		}>,
-		uploadTracker?: Parameters<MiddlewareZipChunk['writeChunk']>[4]
+		uploadTracker?: UploadTracker
 	): Promise<void> {
 		const localFiles = metadata.files;
 
@@ -818,7 +844,7 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 			chunk: ChunkMetadata;
 			zipLength: number;
 		}>,
-		uploadTracker?: Parameters<MiddlewareZipChunk['writeChunk']>[4]
+		uploadTracker?: UploadTracker
 	): Promise<void> {
 		chunk.uncompressedSize = this.measureUncompressed(filesMap);
 
@@ -1074,128 +1100,245 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 		}
 	}
 
-	async consolidate(context: StratusSyncContext): Promise<void> {
-		// 1. Sync first to make sure everything is completely synchronised
-		await this.sync(context);
+	// ==========================================
+	// Consolidation (defragmenting)
+	// ==========================================
 
-		// 2. Read the latest metadata
+	/**
+	 * Groups live files into chunks using the same rule as a sync rollover: start a new chunk when
+	 * the next file would reach `chunkSizeLimit` and the current one is not empty. Works on the sizes
+	 * in local metadata, so `estimateConsolidation` and `consolidate` always agree.
+	 *
+	 * Always returns at least one (possibly empty) chunk: an empty store still needs one archive so
+	 * `isSetUp()` stays true and its tombstones have somewhere to live.
+	 */
+	private planChunks(metadata: StratusMetadata): string[][] {
+		const livePaths = Object.keys(metadata.files).filter(
+			(path) => metadata.files[path].status !== 'deleted'
+		);
+		const { chunks } = livePaths.reduce<{ chunks: string[][]; size: number }>(
+			(plan, path) => {
+				const size = metadata.files[path].size ?? 0;
+				const current = plan.chunks[plan.chunks.length - 1];
+				if (current.length > 0 && plan.size + size >= this.chunkSizeLimit) {
+					plan.chunks.push([path]);
+					plan.size = size;
+					return plan;
+				}
+				current.push(path);
+				plan.size += size;
+				return plan;
+			},
+			{ chunks: [[]], size: 0 }
+		);
+		return chunks;
+	}
+
+	/** See `StratusBase.estimateConsolidation()`. Reads local metadata only. */
+	async estimateConsolidation(context: StratusSyncContext): Promise<ConsolidationEstimate> {
 		const metadata = await context.getLocalMetadata();
-		const localFiles = metadata.files;
+		const plan = this.planChunks(metadata);
+		return {
+			currentChunks: Object.keys(metadata.chunks ?? {}).length,
+			estimatedChunks: plan.length,
+			totalBytes: plan.flat().reduce((sum, path) => sum + (metadata.files[path].size ?? 0), 0)
+		};
+	}
 
-		// Ensure chunks cache is initialised
-		if (!metadata.chunks) {
-			metadata.chunks = {};
+	/** Deletes temp chunk uploads that an interrupted earlier run left on the remote. */
+	private async removeLeftoverTempChunks(context: StratusSyncContext): Promise<void> {
+		const files = await context.backend.listDirectory('/');
+		await Promise.all(
+			files
+				.filter((file) => file.type === 'file' && LEFTOVER_TEMP_CHUNK_REGEX.test(file.name))
+				.map((file) => context.backend.deleteFile(normalisePath(file.path)).catch(() => {}))
+		);
+	}
+
+	/** Files left in `conflict` status, which `consolidate()` refuses to pack. */
+	private unresolvedConflicts(metadata: StratusMetadata): SyncConflict[] {
+		return Object.values(metadata.files)
+			.filter((file) => file.status === 'conflict')
+			.map((file) => ({
+				path: file.path,
+				localModifiedAt: new Date(file.localModifiedAt),
+				remoteModifiedAt: new Date(file.remoteModifiedAt),
+				type: 'conflict' as const
+			}));
+	}
+
+	/**
+	 * Repacks every live file into fresh chunks and replaces the old ones. Must run under the sync
+	 * lock (`StratusBase.consolidate()` takes it), because chunks other devices append to are deleted.
+	 *
+	 * The order is chosen so that stopping at any point leaves a valid remote store:
+	 * - New chunks are numbered after the current highest one (old 1–12 → new 13–17). Later chunks
+	 *   override earlier ones when extracted and the new set holds the newest version of every file,
+	 *   so old and new chunks side by side still restore correctly. It is only larger.
+	 * - They are uploaded under temp names, then renamed in ascending order, and only then are the
+	 *   old chunks deleted. The remote never has zero chunks.
+	 * - Every new chunk carries the cumulative tombstones from the old newest chunk, so a device that
+	 *   missed a deletion still learns about it.
+	 *
+	 * Refuses (throws `SyncConflictError`, remote untouched) while any file is in conflict: packing
+	 * a conflicted file would push this device's unmerged version as if it were settled.
+	 *
+	 * @returns The result of the sync it runs first, for the caller to index.
+	 */
+	async consolidate(context: StratusSyncContext): Promise<SyncResult> {
+		const report = (progress: Omit<SyncProgress, 'phase'>) =>
+			context.reportProgress({ phase: 'defragmenting', ...progress });
+
+		// --- 1. Tidy up after interrupted runs, then sync ---
+		await this.removeLeftoverTempChunks(context);
+
+		report({ step: 'syncing', message: 'Syncing before defragmenting...' });
+		const syncResult = await this.sync(context);
+
+		const metadata = await context.getLocalMetadata();
+		const conflicts = this.unresolvedConflicts(metadata);
+		if (conflicts.length > 0) {
+			throw new SyncConflictError(conflicts);
 		}
 
-		// Find active files. Conflict sidecars (`shared_updates.txt` next to `shared.txt`) are packed
-		// like any other file: an unresolved conflict keeps both versions so the person, not the
-		// middleware, decides which one wins. `resolveConflict()` removes the sidecar once they choose.
-		const activePaths = Object.keys(localFiles).filter(
-			(path) => localFiles[path].status !== 'deleted'
-		);
+		// --- 2. Plan the new chunk set ---
+		const plan = this.planChunks(metadata);
+		const remoteChunks = await this.listRemoteChunks(context.backend);
+		const highestOld = remoteChunks[remoteChunks.length - 1];
+		const firstNewNum = (highestOld?.num ?? 0) + 1;
 
-		// 3. Pack active files into a new set of temp chunks
-		const tempChunks: { path: string; meta: ChunkMetadata; zipLength: number }[] = [];
+		const livePaths = new Set(plan.flat());
+		const tombstones = (
+			highestOld ? (metadata.chunks?.[highestOld.path]?.deleted ?? []) : []
+		).filter((path) => !livePaths.has(path));
 
-		let currentTempChunkNum = 1;
-		let currentTempChunkPath = `/temp_archive_chunk_${String(currentTempChunkNum).padStart(3, '0')}.7z`;
-
-		let currentFilesMap = new Map<string, Uint8Array>();
-		let currentChunkMeta: ChunkMetadata = {
-			uncompressedSize: 0,
-			files: {},
-			deleted: []
+		const totalBytes = plan.flat().reduce((sum, path) => sum + (metadata.files[path].size ?? 0), 0);
+		let completedBytes = 0;
+		let completedChunks = 0;
+		const uploadTracker: UploadTracker = {
+			totalBytes: Math.max(totalBytes, 1),
+			totalChunks: plan.length,
+			getCompletedBytes: () => completedBytes,
+			getCompletedChunks: () => completedChunks,
+			onChunkComplete: (uploadedBytes) => {
+				completedBytes += uploadedBytes;
+				completedChunks++;
+			},
+			progressOverrides: { phase: 'defragmenting', step: 'uploading' }
 		};
 
-		// We will pack files sequentially to respect chunk boundaries
-		await activePaths.reduce(async (promise, path) => {
-			await promise;
-			const content = await context.readLocalFile(path);
-			const fileMeta = localFiles[path];
+		// --- 3. Upload new chunks under temp names ---
+		const staged: Array<{
+			tempPath: string;
+			targetPath: string;
+			chunk: ChunkMetadata;
+			zipLength: number;
+		}> = [];
+		const renamedTempPaths = new Set<string>();
 
-			// If adding this file exceeds the threshold and we already have files in the current chunk, close it and start a new one
-			if (
-				currentChunkMeta.uncompressedSize + content.length >= this.chunkSizeLimit &&
-				currentFilesMap.size > 0
-			) {
-				// Serialize metadata and write the current temp chunk
-				currentChunkMeta.uncompressedSize = this.measureUncompressed(currentFilesMap);
+		try {
+			await plan.reduce(async (previous, paths, index) => {
+				await previous;
+				const targetPath = this.formatChunkPath(firstNewNum + index);
+				const tempPath = `${targetPath}.tmp.${context.lockId || 'consolidate'}`;
 
-				const zipLength = await this.writeChunk(
-					context,
-					currentTempChunkPath,
-					currentFilesMap,
-					currentChunkMeta
-				);
-
-				tempChunks.push({
-					path: currentTempChunkPath,
-					meta: { ...currentChunkMeta },
-					zipLength
+				report({
+					step: 'packing',
+					totalFiles: plan.length,
+					completedFiles: index,
+					currentFile: targetPath,
+					message: `Packing archive ${index + 1} of ${plan.length}...`
 				});
 
-				// Start next temp chunk
-				currentTempChunkNum++;
-				currentTempChunkPath = `/temp_archive_chunk_${String(currentTempChunkNum).padStart(3, '0')}.7z`;
-				currentFilesMap = new Map<string, Uint8Array>();
-				currentChunkMeta = {
-					uncompressedSize: 0,
-					files: {},
-					deleted: []
+				// Files are read one chunk at a time, so only one chunk's worth sits in memory.
+				const filesMap = new Map<string, Uint8Array>();
+				const chunk: ChunkMetadata = { uncompressedSize: 0, files: {}, deleted: [...tombstones] };
+				await paths.reduce(async (previousRead, path) => {
+					await previousRead;
+					const content = await context.readLocalFile(path);
+					filesMap.set(path, content);
+					chunk.files[path] = {
+						size: content.length,
+						modifiedAt: metadata.files[path].localModifiedAt
+					};
+				}, Promise.resolve());
+				chunk.uncompressedSize = this.measureUncompressed(filesMap);
+
+				const zipLength = await this.writeChunk(context, tempPath, filesMap, chunk, uploadTracker);
+				staged.push({ tempPath, targetPath, chunk, zipLength });
+
+				// Keep the lock fresh: a large store can take longer than other devices' stale-lock
+				// timeout, and they must not take the lock mid-run.
+				await context.refreshLock();
+			}, Promise.resolve());
+
+			// --- 4. Swap: rename new chunks into place, lowest first ---
+			await context.assertLockValid();
+			report({
+				step: 'swapping',
+				totalFiles: plan.length,
+				completedFiles: plan.length,
+				message: 'Switching to the new archives...'
+			});
+
+			const newChunksCache: Record<string, ChunkMetadata> = {};
+			await staged.reduce(async (previous, { tempPath, targetPath, chunk, zipLength }) => {
+				await previous;
+				await context.backend.renameFile(tempPath, targetPath);
+				renamedTempPaths.add(tempPath);
+				newChunksCache[targetPath] = {
+					...chunk,
+					...this.chunkRemoteInfo(await context.backend.stat(targetPath), zipLength)
 				};
-			}
+			}, Promise.resolve());
 
-			// Add file to current chunk
-			currentFilesMap.set(path, content);
-			currentChunkMeta.files[path] = {
-				size: content.length,
-				modifiedAt: fileMeta.localModifiedAt
-			};
-			currentChunkMeta.uncompressedSize += content.length;
-		}, Promise.resolve());
-
-		// Add the final temp chunk
-		if (currentFilesMap.size > 0 || tempChunks.length === 0) {
-			currentChunkMeta.uncompressedSize = this.measureUncompressed(currentFilesMap);
-
-			const zipLength = await this.writeChunk(
-				context,
-				currentTempChunkPath,
-				currentFilesMap,
-				currentChunkMeta
+			// --- 5. Delete the old chunks ---
+			report({
+				step: 'cleaning',
+				totalFiles: plan.length,
+				completedFiles: plan.length,
+				message: 'Removing old archives...'
+			});
+			const deletions = await Promise.allSettled(
+				remoteChunks.map((oldChunk) => context.backend.deleteFile(oldChunk.path))
 			);
 
-			tempChunks.push({
-				path: currentTempChunkPath,
-				meta: { ...currentChunkMeta },
-				zipLength
+			// An old chunk that could not be deleted keeps its cache entry. Without one, the next sync
+			// would see it as new, download it and extract its older file versions over newer ones.
+			// The next consolidate() deletes it.
+			const keptOldChunks = remoteChunks.filter(
+				(_, index) => deletions[index].status === 'rejected'
+			);
+			if (keptOldChunks.length > 0) {
+				console.warn(
+					`[MiddlewareZipChunk] consolidate could not delete old chunks: ${JSON.stringify(keptOldChunks.map((c) => c.path))}`
+				);
+			}
+			const keptCache = Object.fromEntries(
+				keptOldChunks
+					.filter((oldChunk) => metadata.chunks?.[oldChunk.path])
+					.map((oldChunk) => [oldChunk.path, metadata.chunks![oldChunk.path]])
+			);
+
+			// Cache entries for chunks that no longer exist are dropped here too.
+			metadata.chunks = { ...keptCache, ...newChunksCache };
+			await context.saveLocalMetadata(metadata);
+
+			report({
+				step: 'cleaning',
+				totalFiles: plan.length,
+				completedFiles: plan.length,
+				percentage: 100,
+				message: 'Defragmenting complete.'
 			});
+			return syncResult;
+		} finally {
+			// Temp chunks never renamed into place (an upload failed or the lock was lost).
+			await Promise.all(
+				staged
+					.filter(({ tempPath }) => !renamedTempPaths.has(tempPath))
+					.map(({ tempPath }) => context.backend.deleteFile(tempPath).catch(() => {}))
+			);
 		}
-
-		// 4. Delete all old remote chunks archive_chunk_*.7z
-		const oldRemoteChunks = await this.listRemoteChunks(context.backend);
-		await oldRemoteChunks.reduce(async (promise, chunk) => {
-			await promise;
-			await context.backend.deleteFile(chunk.path);
-		}, Promise.resolve());
-
-		// 5. Rename temp chunks to final names archive_chunk_*.7z
-		const newChunksCache: Record<string, ChunkMetadata> = {};
-		await tempChunks.reduce(async (promise, chunk, index) => {
-			await promise;
-			const finalChunkNum = index + 1;
-			const finalChunkPath = this.formatChunkPath(finalChunkNum);
-			await context.backend.renameFile(chunk.path, finalChunkPath);
-
-			// Populate cache for local metadata
-			newChunksCache[finalChunkPath] = {
-				...chunk.meta,
-				...this.chunkRemoteInfo(await context.backend.stat(finalChunkPath), chunk.zipLength)
-			};
-		}, Promise.resolve());
-
-		// Update local chunks cache and save
-		metadata.chunks = newChunksCache;
-		await context.saveLocalMetadata(metadata);
 	}
 }

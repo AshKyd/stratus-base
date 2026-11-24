@@ -14,10 +14,16 @@ export interface StorageAuthCredentials {
 	[key: string]: any; // Provider-specific metadata
 }
 
-export type SyncPhase = 'listing' | 'downloading' | 'extracting' | 'uploading' | 'complete';
+export type SyncPhase =
+	'listing' | 'downloading' | 'extracting' | 'uploading' | 'defragmenting' | 'complete';
+
+/** Steps of `StratusBase.consolidate()`, reported with the `defragmenting` phase. */
+export type ConsolidationStep = 'syncing' | 'packing' | 'uploading' | 'swapping' | 'cleaning';
 
 export interface SyncProgress {
 	phase: SyncPhase;
+	/** Set with the `defragmenting` phase. `totalFiles`/`completedFiles` then count chunks. */
+	step?: ConsolidationStep;
 	totalBytes?: number;
 	loadedBytes?: number;
 	totalFiles?: number;

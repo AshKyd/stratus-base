@@ -14,7 +14,12 @@ export type { GithubStorageOptions } from './backends/GithubStorage.ts';
 export { S3Storage } from './backends/S3Storage.ts';
 export type { S3StorageOptions } from './backends/S3Storage.ts';
 
-export { StratusBase, SyncConflictError, SyncLockedError, SyncLockLostError } from './StratusBase.ts';
+export {
+	StratusBase,
+	SyncConflictError,
+	SyncLockedError,
+	SyncLockLostError
+} from './StratusBase.ts';
 export type {
 	FileMetadata,
 	StratusMetadata,
@@ -26,7 +31,8 @@ export type {
 	StratusBaseOptions,
 	StratusBaseEventMap,
 	SyncPhase,
-	SyncProgress
+	SyncProgress,
+	ConsolidationEstimate
 } from './StratusBase.ts';
 
 export { MiddlewareIndividualFile } from './middleware/MiddlewareIndividualFile/MiddlewareIndividualFile.ts';
@@ -45,7 +51,11 @@ export type { SevenZipEntry, SevenZipOptions, PaddingOptions } from './utils/cod
 
 export { MemoryStorage } from './backends/MemoryStorage.ts';
 
-export { generateSecurePassword, generateSecureRandomBytes, secureRandomInt } from './utils/crypto.ts';
+export {
+	generateSecurePassword,
+	generateSecureRandomBytes,
+	secureRandomInt
+} from './utils/crypto.ts';
 export {
 	STRATUS_CREDENTIALS_KEY,
 	loadCredentials,

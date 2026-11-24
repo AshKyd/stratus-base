@@ -1,13 +1,16 @@
-import type { StorageBackend, StorageFileInfo, WriteOptions, SyncPhase, SyncProgress } from './types.ts';
+import type {
+	StorageBackend,
+	StorageFileInfo,
+	WriteOptions,
+	SyncPhase,
+	SyncProgress,
+	ConsolidationStep
+} from './types.ts';
 import { debounceAsync } from './utils/debounceAsync.ts';
 import { normalisePath, isConflictSidecar } from './utils/normalisePath.ts';
-import {
-	loadCredentials,
-	saveCredentials,
-	clearCredentials
-} from './utils/CredentialManager.ts';
+import { loadCredentials, saveCredentials, clearCredentials } from './utils/CredentialManager.ts';
 
-export type { SyncPhase, SyncProgress };
+export type { SyncPhase, SyncProgress, ConsolidationStep };
 
 export interface FileMetadata {
 	path: string;
@@ -91,6 +94,12 @@ export interface StratusSyncContext {
 	sparse: boolean;
 	lockId: string;
 	assertLockValid(): Promise<void>;
+	/**
+	 * Rewrites `/sync.lock` with a fresh `date` while it is still ours, so a long run (such as
+	 * `consolidate()`) is not mistaken for an abandoned lock by other devices. Throws
+	 * `SyncLockLostError` if another device holds it now. Does nothing without a `lockId`.
+	 */
+	refreshLock(): Promise<void>;
 	getLocalMetadata(): Promise<StratusMetadata>;
 	saveLocalMetadata(metadata: StratusMetadata): Promise<void>;
 	readLocalFile(path: string): Promise<Uint8Array>;
@@ -111,9 +120,22 @@ export interface StratusBaseEventMap {
 	reauthrequired: any;
 }
 
+/** What a consolidation is expected to produce, worked out from local metadata only. */
+export interface ConsolidationEstimate {
+	/** Remote chunks the store is split into now (from the local chunk cache). */
+	currentChunks: number;
+	/** Chunks the live files will be packed into. Close but not exact: sizes come from metadata. */
+	estimatedChunks: number;
+	/** Uncompressed bytes of every live file. */
+	totalBytes: number;
+}
+
 export interface StratusMiddleware {
 	sync(context: StratusSyncContext): Promise<SyncResult>;
 	isSetUp(context: StratusSyncContext): Promise<boolean>;
+	/** Repacks the remote store. Runs under the sync lock and returns the result of its first sync. */
+	consolidate?(context: StratusSyncContext): Promise<SyncResult>;
+	estimateConsolidation?(context: StratusSyncContext): Promise<ConsolidationEstimate>;
 }
 
 export interface StratusBaseOptions {
@@ -426,11 +448,7 @@ export class StratusBase extends EventTarget {
 	 * @param content Binary content to write.
 	 * @param options Write-then-rename configurations for atomic writes.
 	 */
-	public async writeFile(
-		path: string,
-		content: Uint8Array,
-		options?: WriteOptions
-	): Promise<void> {
+	public async writeFile(path: string, content: Uint8Array, options?: WriteOptions): Promise<void> {
 		const metadata = await this.getMetadata();
 		const cleanPath = normalisePath(path);
 		const existing = metadata.files[cleanPath];
@@ -485,11 +503,7 @@ export class StratusBase extends EventTarget {
 	 * @param content Text content to write.
 	 * @param options Write-then-rename configurations for atomic writes.
 	 */
-	public async writeTextFile(
-		path: string,
-		content: string,
-		options?: WriteOptions
-	): Promise<void> {
+	public async writeTextFile(path: string, content: string, options?: WriteOptions): Promise<void> {
 		const bytes = new TextEncoder().encode(content);
 		await this.writeFile(path, bytes, options);
 	}
@@ -640,25 +654,33 @@ export class StratusBase extends EventTarget {
 	/**
 	 * Creates a standard sync context bound to this StratusBase instance.
 	 */
-	private createSyncContext(lockId = ''): StratusSyncContext {
+	private createSyncContext(lockId = '', operation = 'sync'): StratusSyncContext {
+		const assertLockValid = async (): Promise<void> => {
+			if (!lockId) return;
+			try {
+				const op = this.backend.readFile('/sync.lock');
+				const bytes = await op.finished;
+				const details: SyncLockDetails = JSON.parse(new TextDecoder().decode(bytes));
+				if (details.lockId !== lockId) {
+					throw new SyncLockLostError();
+				}
+			} catch (err) {
+				if (err instanceof SyncLockLostError) throw err;
+				throw new SyncLockLostError();
+			}
+		};
+
 		return {
 			backend: this.backend,
 			localRoot: this.localRoot,
 			sparse: this.sparse,
 			lockId,
-			assertLockValid: async (): Promise<void> => {
+			assertLockValid,
+			refreshLock: async (): Promise<void> => {
 				if (!lockId) return;
-				try {
-					const op = this.backend.readFile('/sync.lock');
-					const bytes = await op.finished;
-					const details: SyncLockDetails = JSON.parse(new TextDecoder().decode(bytes));
-					if (details.lockId !== lockId) {
-						throw new SyncLockLostError();
-					}
-				} catch (err) {
-					if (err instanceof SyncLockLostError) throw err;
-					throw new SyncLockLostError();
-				}
+				// Check first so a lock another device took over is never overwritten.
+				await assertLockValid();
+				await this.writeLockFile({ lockId, operation });
 			},
 			getLocalMetadata: () => this.getMetadata(),
 			saveLocalMetadata: (meta) => this.saveMetadata(meta),
@@ -800,8 +822,62 @@ export class StratusBase extends EventTarget {
 	 * Dispatches `syncstart`, `sync`, `conflict`, and `error` events.
 	 * Throws `SyncLockedError` if the remote storage is locked, or `SyncConflictError` if conflict conditions arise.
 	 */
-	public sync = debounceAsync(async (): Promise<SyncResult> => {
-		// Concurrency Check (Cooperative Lockfile)
+	public sync = debounceAsync((): Promise<SyncResult> =>
+		this.withSyncLock('sync', (context) => this.middleware.sync(context))
+	);
+
+	/**
+	 * Defragments the remote store on middleware that supports it (`MiddlewareZipChunk`): syncs,
+	 * repacks every live file into fresh chunks, swaps them in and deletes the old ones.
+	 *
+	 * Runs under the sync lock with operation `'defragment'`, so other devices wait instead of
+	 * writing to chunks that are about to be deleted. Emits the same events as `sync()` and returns
+	 * the result of its first sync, so the caller can index what it downloaded.
+	 * Throws `SyncConflictError` without changing the remote while any file is in conflict.
+	 */
+	public consolidate = debounceAsync(async (): Promise<SyncResult> => {
+		const { middleware } = this;
+		if (!middleware.consolidate) {
+			throw new Error('The configured middleware does not support consolidate().');
+		}
+		return this.withSyncLock('defragment', (context) => middleware.consolidate!(context));
+	});
+
+	/**
+	 * Works out how many chunks `consolidate()` would produce, from local metadata only (nothing is
+	 * downloaded). Use it to size a progress display before starting.
+	 */
+	public async estimateConsolidation(): Promise<ConsolidationEstimate> {
+		if (!this.middleware.estimateConsolidation) {
+			throw new Error('The configured middleware does not support estimateConsolidation().');
+		}
+		return this.middleware.estimateConsolidation(this.createSyncContext());
+	}
+
+	// --- Sync lock ---
+
+	/** Writes `/sync.lock` for this client with a fresh `date`. */
+	private async writeLockFile({ lockId, operation }: { lockId: string; operation: string }) {
+		const lockDetails: SyncLockDetails = {
+			lockId,
+			date: new Date().toISOString(),
+			clientName: this.clientName,
+			operation
+		};
+		const lockBytes = new TextEncoder().encode(JSON.stringify(lockDetails, null, 2));
+		await this.backend.writeFile('/sync.lock', lockBytes).finished;
+	}
+
+	/**
+	 * Takes the cooperative `/sync.lock`, runs `run` with a locked context, then releases the lock
+	 * if it is still ours. Throws `SyncLockedError` when another device holds the lock.
+	 *
+	 * Emits `syncstart`, then `sync` with the result, or `conflict` per conflict and `error`.
+	 */
+	private async withSyncLock(
+		operation: string,
+		run: (context: StratusSyncContext) => Promise<SyncResult>
+	): Promise<SyncResult> {
 		const lockStat = await this.backend.stat('/sync.lock');
 		if (lockStat) {
 			let lockDetails: SyncLockDetails = {
@@ -823,34 +899,24 @@ export class StratusBase extends EventTarget {
 			throw lockError;
 		}
 
-		// Write lockfile with unique lockId
 		const lockId =
 			typeof crypto !== 'undefined' && crypto.randomUUID
 				? crypto.randomUUID()
 				: `${this.clientName}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-		const lockDetails: SyncLockDetails = {
-			lockId,
-			date: new Date().toISOString(),
-			clientName: this.clientName,
-			operation: 'sync'
-		};
-		const lockBytes = new TextEncoder().encode(JSON.stringify(lockDetails, null, 2));
-		await this.backend.writeFile('/sync.lock', lockBytes).finished;
+		await this.writeLockFile({ lockId, operation });
 
 		try {
-			const context = this.createSyncContext(lockId);
+			const context = this.createSyncContext(lockId, operation);
 
 			this.emit('syncstart');
 
 			try {
-				const result = await this.middleware.sync(context);
+				const result = await run(context);
 				this.emit('sync', result);
 				return result;
 			} catch (err: any) {
 				if (err instanceof SyncConflictError) {
-					for (const conflict of err.conflicts) {
-						this.emit('conflict', conflict);
-					}
+					err.conflicts.forEach((conflict) => this.emit('conflict', conflict));
 				}
 				this.emit('error', err);
 				throw err;
@@ -866,18 +932,6 @@ export class StratusBase extends EventTarget {
 			} catch {
 				// Ignore errors deleting lockfile on cleanup
 			}
-		}
-	});
-
-	/**
-	 * Defragments the database storage layout on support middleware.
-	 * Packs clean active files sequentially and prunes remote history chunks.
-	 */
-	public async consolidate(): Promise<void> {
-		const context = this.createSyncContext();
-
-		if (typeof (this.middleware as any).consolidate === 'function') {
-			await (this.middleware as any).consolidate(context);
 		}
 	}
 
