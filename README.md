@@ -173,7 +173,7 @@ Both constructors accept an optional `options` (`SevenZipOptions`) object to con
 // Create a .zip archive instead of the default .7z
 const writer = new SevenZipWriter(undefined, {
 	filename: 'archive.zip', // Format is inferred from extension (.zip, .7z, .tar, etc.)
-	extraArgs: ['-mx=1']     // Optional 7-Zip CLI arguments (e.g. compression level)
+	extraArgs: ['-mx=1'] // Optional 7-Zip CLI arguments (e.g. compression level)
 });
 const archiveBytes = await writer.finalize();
 
@@ -228,7 +228,15 @@ configureWasm({ baseUrl: '/wasm', threads: 'auto' });
 - Multi-threaded needs `SharedArrayBuffer`, so the page must send
   `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
   Its pthread workers start from the `multi/js7z.mjs` URL, so it must be same-origin. A CSP needs
-  `script-src 'wasm-unsafe-eval'` and `worker-src 'self'`.
+  `script-src 'wasm-unsafe-eval'` and `worker-src 'self' blob:`.
+- Each 7-Zip command (one archive read or write) runs in its own short-lived worker, created from a
+  `blob:` URL and terminated when the command ends (`js7zWorkerRun.ts`):
+  - js7z can't run twice in one instance, so every archive needs a new one. The multi-threaded
+    build reserves 2 GiB of shared memory per instance. Kept in a long-lived worker, that memory is
+    only freed after GC, and a sync of many chunks runs out of address space.
+  - Terminating the run worker also ends its pthread workers, which frees the memory.
+  - If the browser still can't allocate the memory, the run is retried after 250 ms, 500 ms, 1 s,
+    2 s and 4 s (`ALLOCATION_RETRY_DELAYS_MS`). Other errors are not retried.
 - Node (tests, SSR) ignores `configureWasm` and loads the `js7z-tools` dependency directly.
 - `smokeTestSevenZip()` reports a wrong path at its `load-wasm` step.
 

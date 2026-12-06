@@ -1,5 +1,11 @@
-import type { JS7zFactory, JS7zInstance } from './js7zTypes.ts';
-import { chooseWasmVariant, getWasmConfig, resolveBaseUrl, type WasmVariant } from './wasmConfig.ts';
+import type { JS7zFactory, JS7zJob, JS7zRunResult } from './js7zTypes.ts';
+import {
+	chooseWasmVariant,
+	getWasmConfig,
+	resolveBaseUrl,
+	type WasmVariant
+} from './wasmConfig.ts';
+import { runJS7zInWorker, runJS7zJob } from './js7zWorkerRun.ts';
 import { generateSecureRandomBytes, secureRandomInt, MAX_RANDOM_BYTES_PER_CALL } from './crypto.ts';
 
 export interface SevenZipEntry {
@@ -60,6 +66,13 @@ interface LoadedFactory {
 let loadedFactoryPromise: Promise<LoadedFactory> | undefined;
 let loadedFactoryRevision = -1;
 
+/** Glue URL for the configured build, without loading it. */
+function resolveModuleUrl(): { moduleUrl: URL; variant: WasmVariant } {
+	const config = getWasmConfig();
+	const variant = chooseWasmVariant(config);
+	return { variant, moduleUrl: new URL(`${variant}/js7z.mjs`, resolveBaseUrl(config.baseUrl)) };
+}
+
 async function loadFactory(): Promise<LoadedFactory> {
 	// Node: the `js7z-tools` package (multi-threaded build) straight from node_modules. It works
 	// without cross-origin isolation, and the specifier is held in a variable so browser bundles
@@ -70,9 +83,7 @@ async function loadFactory(): Promise<LoadedFactory> {
 		return { factory, variant: 'multi' };
 	}
 
-	const config = getWasmConfig();
-	const variant = chooseWasmVariant(config);
-	const moduleUrl = new URL(`${variant}/js7z.mjs`, resolveBaseUrl(config.baseUrl));
+	const { moduleUrl, variant } = resolveModuleUrl();
 	const { default: factory } = await import(/* @vite-ignore */ moduleUrl.href).catch(
 		(cause: unknown) => {
 			throw new Error(
@@ -115,15 +126,22 @@ export async function probeJS7z(): Promise<{ variant: WasmVariant; url: string }
 	return { variant, url: wasmUrl.href };
 }
 
-async function createJS7z(): Promise<JS7zInstance> {
-	const { factory, moduleUrl } = await getFactory();
-	// The glue can't reliably find its wasm itself in a worker (its location is the worker's),
-	// so point at it explicitly, next to the glue file.
-	return factory(moduleUrl ? { locateFile: (file: string) => new URL(file, moduleUrl).href } : {});
-}
+// ==========================================
+// Running a 7-Zip command
+// ==========================================
 
-/** Copies bytes off the wasm heap. With the multi-threaded build that heap is a SharedArrayBuffer. */
-const copyOffHeap = (bytes: Uint8Array): Uint8Array => new Uint8Array(bytes);
+/**
+ * Runs one 7-Zip command on a fresh js7z instance. In browsers each command gets its own
+ * short-lived worker, so the instance's memory is freed when it ends (see js7zWorkerRun.ts).
+ * Node (tests) has no such leak to avoid and runs it in-thread.
+ */
+async function runJS7z(job: JS7zJob): Promise<JS7zRunResult> {
+	if (!isNode && typeof Worker === 'function') {
+		return runJS7zInWorker({ moduleUrl: resolveModuleUrl().moduleUrl.href, job });
+	}
+	const { factory, moduleUrl } = await getFactory();
+	return runJS7zJob(factory, moduleUrl?.href, job);
+}
 
 export class SevenZipWriter {
 	private password?: string;
@@ -173,24 +191,15 @@ export class SevenZipWriter {
 	 * seeding it with a previously-produced archive so the new entries are appended to it, and
 	 * returns the resulting archive bytes.
 	 */
-	private async runAdd(entries: SevenZipEntry[], existingArchive?: Uint8Array): Promise<Uint8Array> {
-		const js7z = await createJS7z();
+	private async runAdd(
+		entries: SevenZipEntry[],
+		existingArchive?: Uint8Array
+	): Promise<Uint8Array> {
 		const archivePath = `/out/${this.filename}`;
-
-		js7z.FS.mkdir('/in');
-		js7z.FS.mkdir('/out');
-		if (existingArchive) {
-			js7z.FS.writeFile(archivePath, existingArchive);
-		}
-
-		for (const entry of entries) {
-			const parts = entry.path.split('/');
-			if (parts.length > 1) {
-				const parentDir = parts.slice(0, -1).join('/');
-				js7z.FS.createPath('/in', parentDir, true, true);
-			}
-			js7z.FS.writeFile(`/in/${entry.path}`, entry.data);
-		}
+		const inputFiles = [
+			...(existingArchive ? [{ path: archivePath, data: existingArchive }] : []),
+			...entries.map(({ path, data }) => ({ path: `/in/${path}`, data }))
+		];
 
 		const args = ['a', archivePath, '/in/*'];
 		if (this.password) {
@@ -203,36 +212,24 @@ export class SevenZipWriter {
 		}
 		args.push(...this.extraArgs);
 
-		return new Promise((resolve, reject) => {
-			js7z.onExit = function (exitCode: number) {
-				if (exitCode !== 0) {
-					reject(new Error(`7-Zip compression exited with code ${exitCode}`));
-					return;
-				}
-				try {
-					resolve(copyOffHeap(js7z.FS.readFile(archivePath)));
-				} catch (err) {
-					reject(err);
-				}
-			};
-
-			js7z.onAbort = function (reason?: string) {
-				reject(new Error(`7-Zip WASM aborted: ${reason ?? 'unknown'}`));
-			};
-
-			js7z.callMain(args);
+		const { exitCode, entries: outputFiles } = await runJS7z({
+			inputFiles,
+			args,
+			outputPath: archivePath
 		});
+		if (exitCode !== 0) {
+			throw new Error(`7-Zip compression exited with code ${exitCode}`);
+		}
+		return outputFiles[0].data;
 	}
 
 	/**
 	 * Finalizes compression and returns the final archive bytes.
 	 *
-	 * 7-Zip's `callMain` runs fully synchronously, so a single call for a large entry set would
-	 * block the main thread for the whole compression with no chance to repaint a progress
-	 * update in between. Instead, entries are added in small batches — each batch re-opens the
-	 * archive produced by the previous one and appends to it — with an `await` between batches
-	 * so the caller (and the browser) gets a turn before the next batch's blocking call starts.
-	 * `onProgress` reports the fraction of entries compressed so far (0-100).
+	 * Entries are added in small batches — each batch re-opens the archive produced by the
+	 * previous one and appends to it — so `onProgress` can report the fraction of entries
+	 * compressed so far (0-100). The `await` between batches also gives the caller a turn, which
+	 * matters on the Node path, where `callMain` runs synchronously in-thread.
 	 */
 	async finalize(onProgress?: (percent: number) => void): Promise<Uint8Array> {
 		const BATCH_SIZE = 25;
@@ -342,67 +339,24 @@ export class SevenZipReader {
 			offset += chunk.length;
 		}
 
-		const js7z = await createJS7z();
 		const archivePath = `/in/${this.filename}`;
-
-		// Prepare directories
-		js7z.FS.mkdir('/in');
-		js7z.FS.mkdir('/out');
-		js7z.FS.writeFile(archivePath, archiveBytes);
-
 		const args = ['x', archivePath, '-o/out'];
 		if (this.password) {
 			args.push(`-p${this.password}`);
 		}
 		args.push(...this.extraArgs);
 
-		const exitCode: number = await new Promise<number>((resolve, reject) => {
-			js7z.onExit = function (code: number) {
-				resolve(code);
-			};
-			js7z.onAbort = function (reason?: string) {
-				reject(new Error(`7-Zip WASM aborted during extract: ${reason ?? 'unknown'}`));
-			};
-			js7z.callMain(args);
+		const { exitCode, entries } = await runJS7z({
+			inputFiles: [{ path: archivePath, data: archiveBytes }],
+			args,
+			outputPath: '/out'
 		});
-
 		if (exitCode !== 0) {
 			throw new Error(`7-Zip extraction exited with code ${exitCode}`);
 		}
 
-		// Traverse output directory recursively and yield files
-		const fs = js7z.FS;
-		const yieldFiles = function* (dir: string): Generator<string> {
-			const entries = fs.readdir(dir);
-			for (const entry of entries) {
-				if (entry === '.' || entry === '..') continue;
-				const fullPath = dir === '/' ? `/${entry}` : `${dir}/${entry}`;
-				const stat = fs.stat(fullPath);
-				if (fs.isDir(stat.mode)) {
-					yield* yieldFiles(fullPath);
-				} else {
-					yield fullPath;
-				}
-			}
-		};
-
-		const paths = Array.from(yieldFiles('/out'));
-		for (const fullPath of paths) {
-			// Reconstruct path relative to '/out/'
-			const relativePath = fullPath.substring('/out/'.length);
-			// The size-masking padding file the writer adds is an implementation detail — drop it
-			// so it never surfaces to consumers.
-			if (relativePath.startsWith(PADDING_PATH_PREFIX)) {
-				fs.unlink(fullPath);
-				continue;
-			}
-			const data = copyOffHeap(fs.readFile(fullPath));
-			yield {
-				path: relativePath,
-				data
-			};
-			// Clean up to free virtual memory immediately
-			fs.unlink(fullPath);
-		}
+		// The size-masking padding file the writer adds is an implementation detail — drop it so
+		// it never surfaces to consumers.
+		yield* entries.filter(({ path }) => !path.startsWith(PADDING_PATH_PREFIX));
 	}
 }
