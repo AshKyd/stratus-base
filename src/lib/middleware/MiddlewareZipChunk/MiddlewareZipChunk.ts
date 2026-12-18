@@ -164,14 +164,20 @@ export class MiddlewareZipChunk implements StratusMiddleware {
 	 * bandwidth. This matters because backends vary wildly — GitHub reports no useful timestamp (its
 	 * listing hardcodes the epoch to avoid rate limits) and leans entirely on the commit sha, while S3
 	 * and Dropbox only resolve timestamps to the second.
+	 *
+	 * Timestamps are compared to the whole second. S3-compatible stores (R2, MinIO and others) give
+	 * milliseconds in a listing but whole seconds in `stat()` (the HTTP `Last-Modified` header), so
+	 * the time cached after an upload never equalled the listed one, and every chunk this client
+	 * uploaded was downloaded again on its next sync. A real change still shows in the etag or size.
 	 */
 	private isChunkStale(cached: ChunkMetadata | undefined, remote: RemoteChunkInfo): boolean {
 		if (!cached) return true;
 
+		const toSeconds = (ms?: number) => (ms === undefined ? undefined : Math.floor(ms / 1000));
 		const comparisons = [
 			[cached.etag, remote.etag] as const,
 			[cached.remoteSize, remote.size] as const,
-			[cached.remoteModifiedAt, remote.modifiedAt?.getTime()] as const
+			[toSeconds(cached.remoteModifiedAt), toSeconds(remote.modifiedAt?.getTime())] as const
 		].filter(([ours, theirs]) => ours !== undefined && theirs !== undefined);
 
 		if (comparisons.length === 0) return true;

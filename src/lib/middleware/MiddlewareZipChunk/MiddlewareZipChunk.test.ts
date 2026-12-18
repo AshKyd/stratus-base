@@ -1098,6 +1098,47 @@ test('consolidate() leaves the old chunks untouched when the lock is lost mid-ru
 	assert.ok(backend.getFilesMap().has('/sync.lock'));
 });
 
+test('consolidate() then sync() does not download the new chunks again on S3-style timestamps', async () => {
+	setStorageManager(new MockStorageManager());
+
+	/**
+	 * Like S3-compatible stores: listings carry milliseconds, `stat()` (a HEAD request) only whole
+	 * seconds. Counts chunk downloads.
+	 */
+	class SecondsStatStorage extends MemoryStorage {
+		chunkReads: string[] = [];
+		override async listDirectory(path: string) {
+			const files = await super.listDirectory(path);
+			// Give every listed time a non-zero millisecond part, as a real clock would.
+			return files.map((file) => ({
+				...file,
+				modifiedAt: new Date(Math.floor(file.modifiedAt.getTime() / 1000) * 1000 + 123)
+			}));
+		}
+		override async stat(path: string) {
+			const info = await super.stat(path);
+			if (!info) return info;
+			return { ...info, modifiedAt: new Date(Math.floor(info.modifiedAt.getTime() / 1000) * 1000) };
+		}
+		override readFile(path: string) {
+			if (path.includes('archive_chunk')) this.chunkReads.push(path);
+			return super.readFile(path);
+		}
+	}
+
+	const backend = new SecondsStatStorage();
+	const client = consolidateClient(backend, '/seconds1');
+	await writeAndSync(client, [
+		['/a.md', 'aaaaaaaaaaaaaaa'],
+		['/b.md', 'bbbbbbbbbbbbbbb']
+	]);
+	await client.consolidate();
+
+	backend.chunkReads = [];
+	await client.sync();
+	assert.deepStrictEqual(backend.chunkReads, []);
+});
+
 test('consolidate() keeps tombstones, so a device that missed a deletion still applies it', async () => {
 	setStorageManager(new MockStorageManager());
 	const backend = new MemoryStorage();
